@@ -7,7 +7,73 @@ function load(){return new Promise((ok,no)=>{const r=db.transaction('lab').objec
 function store(v){return new Promise((ok,no)=>{const t=db.transaction('lab','readwrite');if(v)t.objectStore('lab').put(v,'state');else t.objectStore('lab').delete('state');t.oncomplete=ok;t.onerror=()=>no(t.error);t.onabort=()=>no(t.error)})}
 async function commit(v){await store(v);s=v}
 function clock(){return Date.now()+s.offset}
-async function rpc(cfg,name,args){if(cfg.url!==LAB_URL)throw Error('Разрешён только тестовый сервер 0.2.1');const r=await fetch(cfg.url+'/rest/v1/rpc/'+name,{method:'POST',headers:{apikey:cfg.key,'Content-Type':'application/json'},body:JSON.stringify(args),cache:'no-store',signal:AbortSignal.timeout(15000)});let j;try{j=await r.json()}catch{throw Error('HTTP '+r.status)}if(!r.ok)throw Error('HTTP '+r.status+' / '+String(j.message||'Ошибка').slice(0,120));return j}
+// BUG-001: classify RPC failures without changing synchronization.
+class RpcError extends Error {
+  constructor(kind, message, status = null) {
+    super(message);
+    this.name = 'RpcError';
+    this.kind = kind;
+    this.status = status;
+  }
+}
+function rpcTransportError(e) {
+  if (e?.name === 'TimeoutError') {
+    return new RpcError('timeout', 'Сервер не ответил вовремя. Результат запроса не подтверждён');
+  }
+  if (e?.name === 'AbortError') {
+    return new RpcError('aborted', 'Запрос прерван. Результат запроса не подтверждён');
+  }
+  if (navigator.onLine === false) {
+    return new RpcError('offline', 'По данным браузера сеть недоступна. Проверьте подключение к интернету');
+  }
+  return new RpcError('network', 'Не удалось получить ответ от сервера. Проверьте соединение. Результат запроса не подтверждён');
+}
+function rpcHttpError(status, body) {
+  const known = {
+    INVALID_CODE: 'Код приглашения не принят',
+    INVALID_CODE_OR_CONSENT: 'Проверьте код приглашения и согласие на технический тест',
+    INVALID_CODE_OR_WITHDRAWN: 'Код не принят или участие отозвано',
+    WITHDRAWN: 'Участие отозвано',
+    COHORT_FULL: 'Нет свободных экспериментальных мест',
+    INVALID_PAYLOAD: 'Сервер отклонил данные события',
+    INVALID_EVENT: 'Сервер отклонил событие',
+    EVENT_CONFLICT: 'Конфликт идентификатора события',
+    SEQ_CONFLICT: 'Конфликт последовательности событий',
+    INVALID_DAY_OR_TIME: 'Сервер отклонил дату или время события',
+    TIME_ORDER: 'Нарушена последовательность времени событий',
+    HABIT_LIMIT_OR_DUPLICATE: 'Достигнут предел привычек или привычка уже существует',
+    HABIT_OR_DAY_INVALID: 'Привычка или день не подходят для этого действия',
+    MARK_CONFLICT: 'Конфликт отметки привычки'
+  };
+  const code = body?.message;
+  let message = 'Сервер отклонил запрос';
+  let suffix = '';
+  if (status === 401) message = 'Ошибка авторизации запроса. Проверьте публичный ключ подключения';
+  else if (status === 403) message = 'Сервер запретил доступ';
+  else if (status === 429) message = 'Слишком много запросов. Повторите позже';
+  else if (status >= 500) message = 'Ошибка сервера. Результат запроса не подтверждён';
+  else if (typeof code === 'string' && Object.hasOwn(known, code)) {
+    message = known[code];
+    suffix = ' / ' + code;
+  }
+  return new RpcError('http', 'HTTP ' + status + suffix + ' — ' + message, status);
+}
+async function rpc(cfg,name,args) {
+  if (cfg.url !== LAB_URL) throw Error('Разрешён только тестовый сервер 0.2.1');
+  const options = {method:'POST',headers:{apikey:cfg.key,'Content-Type':'application/json'},body:JSON.stringify(args),cache:'no-store',signal:AbortSignal.timeout(15000)};
+  let r;
+  try { r = await fetch(cfg.url+'/rest/v1/rpc/'+name, options); }
+  catch (e) { throw rpcTransportError(e); }
+  let j;
+  try { j = await r.json(); }
+  catch (e) {
+    if (['TimeoutError','AbortError','TypeError'].includes(e?.name)) throw rpcTransportError(e);
+    if (!r.ok) throw rpcHttpError(r.status, null);
+    throw new RpcError('response', 'HTTP '+r.status+' — Сервер вернул некорректный ответ. Результат запроса не подтверждён',r.status);
+  }
+  if (!r.ok) throw rpcHttpError(r.status,j);
+  return j;
+}
 function config(){const url=$('url').value.trim().replace(/\/$/,'');const key=$('apiKey').value.trim(),code=$('code').value.trim();if(url!==LAB_URL||!/^sb_publishable_[A-Za-z0-9_-]+$/.test(key)||!/^[0-9a-f-]{36}:[0-9a-f-]{36}$/i.test(code))throw Error('Проверьте URL, публичный ключ и закрытый код.');return {url,key,code}}
 function refreshSnapshot(v,snap){if(!snap||snap.test!==1||!['A','B'].includes(snap.arm)||!Array.isArray(snap.events))throw Error('Некорректный ответ сервера');if(v.snapshot&&(v.snapshot.participant_id!==snap.participant_id||v.snapshot.arm!==snap.arm))throw Error('Конфликт профиля');v.snapshot=snap;v.offset=Date.parse(snap.server_utc)-Date.now();if(!Number.isFinite(v.offset))throw Error('Ошибка времени сервера');return v}
 function render(){const ready=!!s;$('setup').hidden=ready;$('app').hidden=!ready;if(!ready)return;const p=project(s,clock());$('profile').textContent=p.id+' · '+p.arm;$('dayLabel').textContent='D'+p.day+' · UTC';visual(p);$('total').textContent='Всего выполнено: '+total(p);$('queue').textContent='Ожидает отправки: '+s.queue.length+' · подтверждено сервером: '+s.snapshot.events.length;$('daily').textContent=countDay(p,p.day)+' / '+planned(p,p.day);$('habits').replaceChildren();for(const h of p.habits){const k=p.day+'|'+h.id;const r=el('div',undefined,'habit'),b=el('button',p.marks[k]?'Отменить':'Отметить','secondary');b.disabled=busy||p.day<1||p.day>30||h.from>p.day;b.onclick=()=>add(p.marks[k]?'habit_undone':'habit_done',h.id,undefined,p.day);r.append(el('span',h.name),b);$('habits').append(r)}$('addButton').disabled=busy||p.habits.length>=3||p.day<0||p.day>30;$('habitInput').disabled=$('addButton').disabled;$('history').replaceChildren();for(let d=1;d<=30;d++)$('history').append(el('div','D'+d+' · '+countDay(p,d)+'/'+planned(p,d),'day'+(countDay(p,d)?' active':'')+(p.day===d?' current':'')));for(const k of ['sync','logout','withdraw'])$(k).disabled=busy}
